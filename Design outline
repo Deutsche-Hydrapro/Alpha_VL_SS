@@ -1,0 +1,345 @@
+
+================================= deffinitions =============================
+
+Modes ---------------------------------------------------------------------------------------------
+
+	Mode_POST
+		SUB_POST_BEGIN - program excution, loads parameter and calls last_norm.
+		SUB_POST_IDLE - runs a complete 10 second calibration and test while performing system checks.
+		SUB_POST_LATCH - A modified verison of POST, aim to maintain line pressure.
+	
+	Mode_IDLE - release brake and keep system free of pressure.
+		SUB_IDLE_EXECUTE - set release conditions and actions the intial release of pressure.
+		SUB_IDLE_HOLD - maintains pressure state while monitoring system and adujusting to conditions acordingly.
+		
+	Mode_LATCHED - Builds pressure, applying brakes and maintain constain pressure.
+		SUB_LATCH_EXECUTE - Set pressure building conditions and actions the application of brakes.
+		SUB_LATCH_HOLD - maintains pressure state while monitoring system and adujusting to conditions acordingly.
+		
+	Mode_ESTOP - Much like LATCHED but more urgent and ignores most conditions and all user input.
+		SUB_ESTOP_EXECUTE - Ditto, more agressive application, only obeying ERR_FLAG_LEAK CONDITION.
+		SUB_ESTOP_HOLD - Ditto, all UI is ignored; only terminates when main supply has returned. 
+		
+	Mode_PAUSE - Halts all operatoration, with the exception of active monitoring and LEDs or bleed function.
+		SUB_PAUSE_HALT - ditto.
+		SUB_PAUSE_BLEED - Runs pump to a set thershold constantly while pulsing valve to assist line bleeding operation.
+
+
+Core Events --------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+	Input specific:
+		EV_MAIN_SUPPLY_DROPOUT == INT_1_ESTP on GPIO22
+			- When the main supply is cut, a change from high to low or vice versa is detected, triggering this event via the INT_1_ESTP interupt and raises the FLAG_ESTP_1 flag. 
+		
+		EV_MAIN_SUPPLY_RETURN == INT_1_OK on GPIO22
+			- When the main supply returns, like above, triggers this event via INT_1_OK interupt and lowers the FLAG_ESTP_1 flag.
+		
+		EV_BRAKE_ON == INT_2_BRAKE_ON on GPIO19 
+			- GPIO19 going high trips a low level interupt that triggers this event.
+		
+		EV_BRAKE_OFF == INT_2_BRAKE_ON on GPIO18
+			- GPIO18 going high trips a low level interupt that triggers this event.
+		
+		EV_BLEED_PAUSE_IN (bleed/pause input high) == INT_2_PAUSE on GPIO5
+			- GPIO5 going high trips a low level interupt that triggers this event.
+		
+		EV_BLEED_PAUSE_OUT (bleed/pause input low) == INT_2_PAUSE on GPIO5
+			- GPIO5 going low trips a low level interupt that triggers this event.
+
+	Software specific:
+		
+		EV_POST_DONE - low level event indictating POST is done and will proceed to last_norm.
+	
+	
+	
+	
+Monitoring Events --------------------------------------------------------------------------------------------------------------------------------------------------------------
+	
+	EV_ACTIVE_MOTOR - triggers monitor function to listen in when the motor is being used to record it's preformance.
+	EV_PASSIVE_MOTOR - indictate when the motor shuting off so monitor function can process the data.
+	
+
+Condition adding Error Events --------------------------------------------------------------------------------------------------------------------------------------------------
+
+	Interupt Attached sensors:
+		EV_FLUID_LOW == INT_2_LOWFLUID
+			- GPIO27 going high trips a low level interupt that triggers this event and raises the FLAG_CON_ERR_fl.
+			
+		EV_FLUID_LOW == INT_2_FLUID_OK
+			- GPIO27 going LOW trips a low level interupt that triggers this event and lowers the FLAG_CON_ERR_fl.
+	
+	software monitoring specific: 
+		EV_HIGH_TEMP == FLAG_CON_ERR_2.
+			- Temperature over thershold for given period, thermal throttle motor back and increase soft start duration.
+		
+		EV_HIGH_CURRENT == FLAG_CON_ERR_3
+			- steady-state current over thershold for given period, throttle motor and increase soft start duration.
+		
+		EV_High_spikes == FLAG_CON_ERR_4
+			- Abnormal spikes from fly back/transients, throttle motor and increase soft start duration.
+			
+		EV_Low_supply == FLAG_CON_ERR_5
+			- Supply voltage is too low to reach nomimal pressure; adjust nomimal pressure output to meet voltage supply 
+			
+		EV_DANGER_current == FLAG_CON_ERR_6
+			- Exstream high current, dead short in motor circuit; possible or immediate damage.
+			- Enter ESTOP with condition 1, lock up and lock out.
+		
+	Software errors:	
+		EV_software_int_err == FLAG_CON_ERR_7
+		EV_software_core_err == FLAG_CON_ERR_8	
+		EV_software_monit_err == FLAG_CON_ERR_9
+		EV_software_mem_err == FLAG_CON_ERR_10
+		EV_software_crash == FLAG_CON_ERR_11
+
+Flags -------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+		FLAG_ESTP_1
+		FLAG_CON_ERR_fl
+		FLAG_CON_ERR_2
+		FLAG_CON_ERR_3
+		FLAG_CON_ERR_4
+		FLAG_CON_ERR_5
+		FLAG_CON_ERR_6
+		FLAG_CON_ERR_7
+		FLAG_CON_ERR_8
+		FLAG_CON_ERR_9
+		FLAG_CON_ERR_10
+		FLAG_CON_ERR_11
+
+Non-volite memory--------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+	Stored parameters:
+		NVM_BTCNT - boot counter
+		NVM_LNM - 1 OR 0 - corresponding to modes; 1 = LATCHED, 0 = IDLE.
+			
+	Stored data:	
+		NVM_POST_EMI -  preheat-soak referrence measured from release curves/slope recorded in POST. (updated and overwrtten after each POST_IDLE test)
+		NVM_POST_COLD - use as ambient temp reference or preheat-soak referrence. (updated and overwrtten after each POST_IDLE test).
+		NVM_MTR_Perf - an 10x8 array of data from 10 of the last recent performance curves of EV_ACTIVE_MOTOR events. (overwrites the earliest set)
+		MVM_MAP - a map generated from the data of the most recent performance curve from a EV_ACTIVE_MOTOR event.
+		
+	SPIFFS:
+		MAP_REF - a reference theorical MAP values to compare to.
+
+	
+=================================== Modes, functions and subroutines flow ======================================================================================================
+
+Mode (POST)--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+	Entry conditions:
+		# AFTER mcu boot and intialisaion, UPON program excution.
+		
+	Transitions: 
+		→ MODE_POST, SUB_POST_IDLE
+			↪ MODE_IDLE, SUB_IDLE_EXECUTE
+			
+		→ MODE_POST, SUB_POST_IDLE
+			↪EV_POST_DONE
+				↪ MODE_LATCHED, SUB_LATCH_EXECUTE
+			
+		→ EV_MAIN_SUPPLY_DROPOUT 
+			↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
+						
+	
+		# call last_norm_mode == NORM_IDLE
+		
+	inside MODE_POST:
+		# load MAP in to RAM
+		# set parameters
+		# check for MAIN_SUPPLY_DROPOUT event
+				→ EV_MAIN_SUPPLY_DROPOUT == 'true'
+					↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
+					
+		# call last_norm_mode
+					
+			→last_norm_mode == NORM_LATCH
+					↪ MODE_POST, SUB_POST_IDLE
+						
+		Inside SUB_POST_IDLE:
+			Event:
+					→last_norm_mode == NORM_IDLE
+				
+			# run POST_IDLE routine and save/overwrite results in non-voltile.
+				
+			Transitions:
+				→ MODE_POST, SUB_POST_IDLE & EV_POST_DONE  
+					↪ MODE_IDLE, SUB_IDLE_EXECUTE.
+					
+				→ EV_MAIN_SUPPLY_DROPOUT 
+					↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
+					
+		Inside SUB_POST_LATCH:
+			Event:
+					→last_norm_mode == NORM_LATCH
+				
+			# run POST_LATCH routine
+				
+			Transitions:
+				→ MODE_POST, SUB_POST_IDLE & EV_POST_DONE  
+					↪ MODE_IDLE, SUB_IDLE_EXECUTE.
+						
+				→ EV_MAIN_SUPPLY_DROPOUT 
+					↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
+				
+			
+
+Mode (idle)---------------------------------------------------------------------------------------------
+	Entry points:
+		ALL 
+			-excluding SUB_**_EXECUTE.
+
+		Entry conditions:
+			LATCHED:
+				Event:
+					→ EV_BRAKE_OFF.
+				 
+				Transition: 	
+					MODE_LATCHED, SUB_LATCH_HOLD. 
+						↪ MODE_IDLE, SUB_IDLE_EXECUTE.
+				
+			PAUSE:
+				Event:
+					→ EV_BLEED_PAUSE_OUT & last_norm_mode == NORM_IDLE
+					
+				Transition:
+					MODE_PAUSE, SUB_PAUSE_HALT.
+						↪ MODE_IDLE, SUB_IDLE_EXECUTE. 
+					
+			ESTOP:
+				Event:
+					→ EV_MAIN_SUPPLY_RETURN & last_norm_mode == NORM_IDLE
+				Transition:
+					MODE_ESTOP, SUB_ESTOP_HOLD   
+						↪ MODE_IDLE, SUB_IDLE_EXECUTE.
+							
+		Inside IDLE:
+			SUB_IDLE_EXECUTE
+			# excute idle release routine 
+				↪ SUB_IDLE_HOLD 
+		
+			SUB_IDLE_HOLD:
+				# watch and act
+					EV_BRAKE_ON 
+						↪ MODE_LATCHED, SUB_LATCH_EXECUTE.
+			
+					EV_BLEED_PAUSE_IN 
+						↪ MODE_PAUSE, SUB_PAUSE_HALT.
+		
+					EV_MAIN_SUPPLY_DROPOUT 
+						↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
+Mode (LATCHED)----------------------------------------------------------------------------------------
+	Entry points:
+		ALL 
+			-excluding SUB_**_EXECUTE.
+
+		Entry conditions:
+			IDLE:
+				Event:
+					→ EV_BRAKE_ON.
+				 
+				Transition: 	
+					MODE_LATCHED, SUB_LATCH_HOLD. 
+						↪ MODE_LATCHED, SUB_LATCH_EXECUTE.
+				
+			PAUSE:
+				Event:
+					→ EV_BLEED_PAUSE_OUT & last_norm_mode == NORM_LATCHED
+					
+				Transition:
+					MODE_PAUSE, SUB_PAUSE_HALT.
+						↪ MODE_LATCHED, SUB_LATCH_EXECUTE. 
+					
+			ESTOP:
+				Event:
+					→ EV_MAIN_SUPPLY_RETURN & last_norm_mode == NORM_LATCHED
+				Transition:
+					MODE_ESTOP, SUB_ESTOP_HOLD   
+						↪ MODE_LATCHED, SUB_LATCH_EXECUTE.
+							
+		Inside LATCHED:
+			SUB_LATCH_EXECUTE
+				# excute latching routine 
+					↪ SUB_LATCH_HOLD 
+		
+			SUB_IDLE_HOLD:
+				# watch and act
+					EV_BRAKE_OFF 
+						↪ MODE_IDLE, SUB_IDLE_EXECUTE.
+			
+					EV_BLEED_PAUSE_IN 
+						↪ MODE_PAUSE, SUB_PAUSE_HALT.
+		
+					EV_MAIN_SUPPLY_DROPOUT 
+						↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
+								
+Mode (ESTOP)------------------------------------------------------------------------------------------
+	Entry points:
+		ALL 
+			-excluding SUB_**_EXECUTE
+		
+	Entry conditions:
+		# on signal state change → EV_MAIN_SUPPLY_DROPOUT 
+			↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
+
+	Inside ESTOP:
+
+		SUB_ESTOP_EXECUTE 
+			# once pressure is up.
+				↪ SUB_ESTOP_HOLD	
+				
+		In SUB_ESTOP_HOLD:
+			Ignore inputs:
+				- brake_on/off
+				- bleed/pause
+				
+			Watch only and react to:
+				- main supply return
+				- low fluid
+				
+		Exit transisitons:
+			On EV_MAIN_SUPPLY_RETURN:
+				- Return to last_norm_mode 
+						↪ MODE_IDLE/LATCHED, *_EXECUTE.
+			
+Mode (Pause)-------------------------------------------------------------------------------------------
+	Entry points:
+		IDLE_HOLD; 
+		LATCH_HOLD;
+			
+	Entry conditions;
+		Event:
+			→ EV_BLEED_PAUSE_ON & EV_MAIN_SUPPLY_DROPOUT == LOW
+				 
+		Transition: 	
+			MODE_LATCHED, SUB_LATCH_HOLD. 
+				↪ MODE_PAUSE, SUB_PAUSE_HALT.
+				
+			MODE_IDLE, SUB_IDLE_HOLD. 
+				↪ MODE_PAUSE, SUB_PAUSE_HALT.
+				
+	inside SUB_PAUSE_HALT;		
+		# Do nothing except, watch EV_BLEED_PAUSE_IN, blink LED and watch supply votlage.
+					
+				Exit transisitons:
+					→ ON IN_BRAKE_ON going 'HIGH': 
+						↪ MODE_PAUSE, SUB_PAUSE_BLEED.
+				
+					→ On EV_BLEED_PAUSE_OUT;
+						- Return to last_norm_mode 
+							↪ MODE_IDLE/LATCHED, *_EXECUTE.
+			
+					→ On EV_MAIN_SUPPLY_DROPOUT;
+						↪ MODE_ESTOP, SUB_ESTOP_EXECUTE;.
+		
+			SUB_PAUSE_BLEED;
+				# Run bleed routine (80% pressure + valve pulses).
+				
+				Exit transisitons;
+					→ ON IN_BRAKE_ON going 'LOW': 
+						↪ MODE_PAUSE, SUB_PAUSE_HALT.
+					
+					→ On EV_BLEED_PAUSE_OUT:
+						↪ Return to last_norm_mode → MODE_IDLE/LATCHED, *_EXECUTE.
+				
+					→ On EV_MAIN_SUPPLY_DROPOUT:
+						↪ MODE_ESTOP, SUB_ESTOP_EXECUTE.
